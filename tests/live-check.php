@@ -21,6 +21,11 @@ use function NexWallAdapter\make_http_client;
 use const NexWallAdapter\DEFAULT_BASE_URL;
 use const NexWallAdapter\VERSION;
 
+if (PHP_SAPI !== 'cli') { // command line only: never run over the web (Nginx ignores .htaccess)
+    http_response_code(404);
+    exit;
+}
+
 \define('NEXWALL_ADAPTER_NO_RUN', true);
 
 $root = dirname(__DIR__);

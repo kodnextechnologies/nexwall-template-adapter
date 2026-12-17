@@ -1,6 +1,6 @@
 <?php
 /**
- * NexWall Template Adapter 1.0.0
+ * NexWall Template Adapter 1.0.1
  *
  * A single-file PHP 8 proxy that sits between a wallpaper-app template and the NexWall Wallpaper API
  * (https://nexwall.kodnextech.com/wallpaper-api).
@@ -11,7 +11,7 @@
  *  - Caches API responses (JSON only, never image files) on disk for at most 24 hours,
  *    and drops a cached item as soon as the API answers 404 or 403 for it.
  *  - Passes 429 (quota) and 403 (plan) details, including upgrade_url, through to the caller.
- *  - Limits requests per client IP (IPv6 grouped by /64).
+ *  - Limits requests per client IP (IPv6 grouped by /64), and optionally all API calls together.
  *
  * Setup: copy config.example.php to config.php, add your API key, upload api.php + config.php.
  * Requirements: PHP 8.0+, the curl extension (or allow_url_fopen), a writable cache folder.
@@ -22,7 +22,7 @@ declare(strict_types=1);
 
 namespace NexWallAdapter;
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 
 /** Hard cap for the age of any cached API response, in seconds (24 hours). */
 const MAX_CACHE_AGE = 86400;
@@ -116,12 +116,16 @@ final class StreamHttpClient implements HttpClient
             'follow_location' => 0,
         ]]);
 
-        $body = @file_get_contents($url, false, $context);
-        if (function_exists('http_get_last_response_headers')) {
-            $raw = http_get_last_response_headers() ?? []; // PHP 8.4+
-        } else {
-            $legacy = 'http_response_header'; // the magic variable of PHP < 8.4
-            $raw = $$legacy ?? [];
+        // The response headers come from the stream's metadata. This works on every PHP version
+        // (the $http_response_header variable is not reliable inside a method and is deprecated).
+        $stream = @fopen($url, 'rb', false, $context);
+        $body = false;
+        $raw = [];
+        if ($stream !== false) {
+            $meta = stream_get_meta_data($stream);
+            $raw = is_array($meta['wrapper_data'] ?? null) ? $meta['wrapper_data'] : [];
+            $body = stream_get_contents($stream);
+            fclose($stream);
         }
 
         $status = 0;
@@ -271,11 +275,16 @@ final class FileCache
 
 final class RateLimiter
 {
+    /**
+     * @param int $maxClientsPerFile counters kept per file; the least recently seen are dropped first
+     */
     public function __construct(
         private string $dir,
         private int $perMinute,
-        private int $perDay
+        private int $perDay,
+        private int $maxClientsPerFile = 2000
     ) {
+        $this->maxClientsPerFile = max(1, $maxClientsPerFile);
     }
 
     /** Counts one request. Returns the seconds to wait when the client is over a limit, else null. */
@@ -287,8 +296,11 @@ final class RateLimiter
         if (!is_dir($this->dir) && !@mkdir($this->dir, 0750, true) && !is_dir($this->dir)) {
             return null; // fail open: a broken cache folder must not take the app down
         }
-        // Raw IPs are never written to disk, only a hash of them.
-        $fh = @fopen($this->dir . '/' . hash('sha256', 'nexwall-adapter|' . $client) . '.json', 'c+');
+        // Raw IPs are never written to disk, only a hash of them. All counters share at most 256
+        // files of bounded size, so requests from very many addresses cannot fill the disk or use
+        // up the hosting account's inodes.
+        $id = 'c' . substr(hash('sha256', 'nexwall-adapter|' . $client), 0, 24);
+        $fh = @fopen($this->dir . '/' . substr($id, 1, 2) . '.json', 'c+');
         if ($fh === false) {
             return null;
         }
@@ -296,11 +308,12 @@ final class RateLimiter
         try {
             flock($fh, LOCK_EX);
             $raw = stream_get_contents($fh);
-            $state = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
-            $state = is_array($state) ? $state : [];
+            $all = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            $all = is_array($all) ? $all : [];
 
             $minute = intdiv($now, 60);
             $day = intdiv($now, 86400);
+            $state = is_array($all[$id] ?? null) ? $all[$id] : [];
             $minuteCount = ($state['m'] ?? null) === $minute ? (int) ($state['mc'] ?? 0) : 0;
             $dayCount = ($state['d'] ?? null) === $day ? (int) ($state['dc'] ?? 0) : 0;
 
@@ -311,9 +324,20 @@ final class RateLimiter
                 return 86400 - ($now % 86400);
             }
 
+            unset($all[$id]); // added again below, so the file stays ordered from least to most recently seen
+            foreach ($all as $other => $counter) {
+                if (!is_array($counter) || ($counter['d'] ?? null) !== $day) {
+                    unset($all[$other]); // counters of earlier days are no longer needed
+                }
+            }
+            $all[$id] = ['m' => $minute, 'mc' => $minuteCount + 1, 'd' => $day, 'dc' => $dayCount + 1];
+            if (count($all) > $this->maxClientsPerFile) {
+                $all = array_slice($all, -$this->maxClientsPerFile, null, true);
+            }
+
             ftruncate($fh, 0);
             rewind($fh);
-            fwrite($fh, (string) json_encode(['m' => $minute, 'mc' => $minuteCount + 1, 'd' => $day, 'dc' => $dayCount + 1]));
+            fwrite($fh, (string) json_encode($all));
             fflush($fh);
 
             return null;
@@ -333,6 +357,51 @@ final class RateLimiter
             }
         }
     }
+}
+
+/**
+ * Cloudflare's published edge addresses (https://www.cloudflare.com/ips/, checked 2026-12-17). Used
+ * when trust_proxy_header is HTTP_CF_CONNECTING_IP and trusted_proxies is empty.
+ */
+const CLOUDFLARE_RANGES = [
+    '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+    '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+    '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+    '2a06:98c0::/29', '2c0f:f248::/32',
+];
+
+/** Loopback and private networks: a reverse proxy on the same server or in the same network. */
+const PRIVATE_RANGES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '::1/128', 'fc00::/7'];
+
+/** True when $ip is inside one of $ranges ("1.2.3.4", "10.0.0.0/8", "2001:db8::/32"). @param array<mixed> $ranges */
+function ip_in_ranges(string $ip, array $ranges): bool
+{
+    $address = filter_var($ip, FILTER_VALIDATE_IP) !== false ? inet_pton($ip) : false;
+    if ($address === false) {
+        return false;
+    }
+    foreach ($ranges as $range) {
+        $parts = explode('/', trim((string) $range), 2);
+        $network = filter_var($parts[0], FILTER_VALIDATE_IP) !== false ? inet_pton($parts[0]) : false;
+        if ($network === false || strlen($network) !== strlen($address)) {
+            continue;
+        }
+        $bits = isset($parts[1]) ? (ctype_digit($parts[1]) ? (int) $parts[1] : -1) : strlen($address) * 8;
+        if ($bits < 0 || $bits > strlen($address) * 8) {
+            continue;
+        }
+        $bytes = intdiv($bits, 8);
+        if (substr($address, 0, $bytes) !== substr($network, 0, $bytes)) {
+            continue;
+        }
+        $rest = $bits % 8;
+        if ($rest === 0 || (ord($address[$bytes]) >> (8 - $rest)) === (ord($network[$bytes]) >> (8 - $rest))) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,7 +549,9 @@ final class Config
             'max_page' => 50,
             'allow_live' => false,
             'rate_limit' => ['per_minute' => 60, 'per_day' => 3000],
+            'upstream_limit' => ['per_minute' => 0, 'per_day' => 0],
             'trust_proxy_header' => '',
+            'trusted_proxies' => [],
             'app_token' => '',
             'cors_allow_origin' => '',
             'timeout' => 10,
@@ -538,7 +609,7 @@ final class Config
     {
         $defaults = self::defaults();
         $merged = array_replace($defaults, $config);
-        foreach (['cache_ttl', 'rate_limit', 'output'] as $group) {
+        foreach (['cache_ttl', 'rate_limit', 'upstream_limit', 'output'] as $group) {
             $merged[$group] = array_replace($defaults[$group], is_array($config[$group] ?? null) ? $config[$group] : []);
         }
 
@@ -550,6 +621,8 @@ final class Config
         $merged['max_page'] = max(1, (int) $merged['max_page']);
         $merged['timeout'] = max(1, min(30, (int) $merged['timeout']));
         $merged['trust_proxy_header'] = (string) $merged['trust_proxy_header'];
+        $proxies = is_string($merged['trusted_proxies']) ? [$merged['trusted_proxies']] : $merged['trusted_proxies'];
+        $merged['trusted_proxies'] = is_array($proxies) ? array_values(array_map('strval', array_filter($proxies, 'is_scalar'))) : [];
         $merged['app_token'] = (string) $merged['app_token'];
         $merged['cors_allow_origin'] = (string) $merged['cors_allow_origin'];
         $merged['action_aliases'] = is_array($merged['action_aliases']) ? $merged['action_aliases'] : [];
@@ -602,6 +675,8 @@ final class Adapter
     private array $config;
     private FileCache $cache;
     private RateLimiter $limiter;
+    /** Counts the calls that reach the NexWall API, for all visitors together (upstream_limit). */
+    private RateLimiter $upstreamLimiter;
     /** @var callable */
     private $clock;
 
@@ -615,6 +690,11 @@ final class Adapter
             $this->config['cache_dir'] . '/ratelimit',
             (int) $this->config['rate_limit']['per_minute'],
             (int) $this->config['rate_limit']['per_day']
+        );
+        $this->upstreamLimiter = new RateLimiter(
+            $this->config['cache_dir'] . '/ratelimit',
+            (int) $this->config['upstream_limit']['per_minute'],
+            (int) $this->config['upstream_limit']['per_day']
         );
     }
 
@@ -632,7 +712,39 @@ final class Adapter
             $response = $this->errorResponse($e);
         }
 
-        return $this->withCors($response);
+        return $this->withCors($this->hideKey($response));
+    }
+
+    /**
+     * Last line of defence: the API key never leaves this server, even if an upstream message
+     * (passed through on 403/404/422/429) or a mapped field were ever to contain it.
+     */
+    private function hideKey(Response $response): Response
+    {
+        $needle = $this->keyNeedle();
+        if ($needle === '') {
+            return $response;
+        }
+        array_walk_recursive($response->body, static function (mixed &$value) use ($needle): void {
+            if (is_string($value) && str_contains($value, $needle)) {
+                $value = str_replace($needle, '[hidden]', $value);
+            }
+        });
+        foreach ($response->headers as $name => $value) {
+            $response->headers[$name] = str_replace($needle, '[hidden]', $value);
+        }
+
+        return $response;
+    }
+
+    /** The secret part of the key ("42|secret" keys: the part after "|"), or '' for a short or missing key. */
+    private function keyNeedle(): string
+    {
+        $key = (string) $this->config['api_key'];
+        $bar = strrpos($key, '|');
+        $secret = $bar !== false ? substr($key, $bar + 1) : $key;
+
+        return strlen($secret) >= 8 ? $secret : (strlen($key) >= 8 ? $key : '');
     }
 
     /**
@@ -881,6 +993,13 @@ final class Adapter
             return $this->success($request, $entry['data'], 'HIT', $age);
         }
 
+        // Adapter-wide budget of API calls (all visitors together): per-IP limits alone cannot stop
+        // many addresses from spending the owner's daily quota with requests the cache cannot answer.
+        $wait = $this->upstreamLimiter->hit('upstream_limit', $now);
+        if ($wait !== null) {
+            return $this->staleOr($entry, $age, $request, new AdapterError(503, 'busy', 'The wallpaper service is busy. Please try again shortly.', ['retry_after' => $wait], ['Retry-After' => (string) $wait]));
+        }
+
         $url = $this->config['base_url'] . $request['path'];
         if ($request['query'] !== []) {
             $url .= '?' . http_build_query($request['query'], '', '&', PHP_QUERY_RFC3986);
@@ -1121,16 +1240,23 @@ final class Adapter
     /** @param array<string,mixed> $server */
     private function clientKey(array $server): string
     {
-        $ip = '';
+        $ip = self::normalizeIp(is_string($server['REMOTE_ADDR'] ?? null) ? $server['REMOTE_ADDR'] : '');
         $header = $this->config['trust_proxy_header'];
-        if ($header !== '' && is_string($server[$header] ?? null)) {
-            $ip = trim(explode(',', $server[$header])[0]);
-        }
-        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
-            $ip = is_string($server['REMOTE_ADDR'] ?? null) ? trim($server['REMOTE_ADDR']) : '';
-        }
-        if (stripos($ip, '::ffff:') === 0 && filter_var(substr($ip, 7), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-            $ip = substr($ip, 7); // IPv4-mapped IPv6
+        // The proxy header is only believed when the request really comes from one of our proxies;
+        // anyone who reaches the server directly could send any value in it.
+        if ($ip !== '' && $header !== '' && is_string($server[$header] ?? null) && $this->isTrustedProxy($ip)) {
+            // Walk the hops from the right (the entry our proxy added) and stop at the first address
+            // that is not one of our proxies. Entries further left are whatever the client sent.
+            foreach (array_reverse(explode(',', $server[$header])) as $hop) {
+                $hop = self::normalizeIp($hop);
+                if ($hop === '') {
+                    break;
+                }
+                $ip = $hop;
+                if (!$this->isTrustedProxy($hop)) {
+                    break;
+                }
+            }
         }
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
             $binary = inet_pton($ip);
@@ -1140,6 +1266,31 @@ final class Adapter
         }
 
         return 'v4:' . ($ip !== '' ? $ip : 'unknown');
+    }
+
+    /** A valid IP address (IPv4-mapped IPv6 turned into IPv4), or '' when $value is not one. */
+    private static function normalizeIp(string $value): string
+    {
+        $ip = trim($value);
+        if (stripos($ip, '::ffff:') === 0 && filter_var(substr($ip, 7), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            $ip = substr($ip, 7);
+        }
+
+        return filter_var($ip, FILTER_VALIDATE_IP) !== false ? $ip : '';
+    }
+
+    /**
+     * trusted_proxies from config.php; when it is empty: Cloudflare's addresses for
+     * HTTP_CF_CONNECTING_IP, else only loopback and private networks (a proxy on the same host or LAN).
+     */
+    private function isTrustedProxy(string $ip): bool
+    {
+        $ranges = $this->config['trusted_proxies'];
+        if ($ranges === []) {
+            $ranges = strtoupper($this->config['trust_proxy_header']) === 'HTTP_CF_CONNECTING_IP' ? CLOUDFLARE_RANGES : PRIVATE_RANGES;
+        }
+
+        return ip_in_ranges($ip, $ranges);
     }
 
     /** @param array{kind:string,path:string,query:array<string,int|string>,ttl:string,page:int,skip:bool} $request */
@@ -1166,7 +1317,8 @@ final class Adapter
     private function log(string $message): void
     {
         if ($this->config['log_errors']) {
-            error_log('[nexwall-adapter] ' . $message);
+            $needle = $this->keyNeedle();
+            error_log('[nexwall-adapter] ' . ($needle === '' ? $message : str_replace($needle, '[hidden]', $message)));
         }
     }
 }
@@ -1188,7 +1340,8 @@ function array_is_list_compat(array $array): bool
 // Entry point
 // ---------------------------------------------------------------------------------------------
 
-function run(): void
+/** @return array<string,mixed> config.php (or NEXWALL_ADAPTER_CONFIG), with NEXWALL_API_KEY applied */
+function load_config(): array
 {
     $configFile = getenv('NEXWALL_ADAPTER_CONFIG') ?: __DIR__ . '/config.php';
     $config = is_file($configFile) ? require $configFile : [];
@@ -1198,7 +1351,41 @@ function run(): void
         $config['api_key'] = $envKey;
     }
 
+    return $config;
+}
+
+function send_response(Response $response, string $method): void
+{
+    http_response_code($response->status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('X-Content-Type-Options: nosniff');
+    foreach ($response->headers as $name => $value) {
+        header($name . ': ' . $value);
+    }
+    if ($response->status !== 204 && $method !== 'HEAD') {
+        echo json_encode($response->body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    }
+}
+
+function run(): void
+{
+    // PHP warnings must never end up in the JSON: they can show server paths or settings.
+    if (function_exists('ini_set')) {
+        @ini_set('display_errors', '0');
+    }
     $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    $failure = static fn (string $code, string $message): Response => new Response(500, ['status' => 'error', 'error' => $code, 'message' => $message], ['Cache-Control' => 'no-store']);
+
+    try {
+        $config = load_config();
+    } catch (\Throwable $e) {
+        // Never show or log the message: for a key pasted without quotes, PHP puts the key in it.
+        error_log('[nexwall-adapter] config.php could not be loaded (' . get_class($e) . ' on line ' . $e->getLine() . '). Check that the api_key value is in quotes.');
+        send_response($failure('config_error', 'The adapter is not set up correctly. The site owner should check config.php.'), $method);
+
+        return;
+    }
+
     $params = $_GET;
     if ($method === 'POST') {
         $params = array_replace($params, $_POST);
@@ -1211,18 +1398,15 @@ function run(): void
         }
     }
 
-    $adapter = new Adapter($config, make_http_client());
-    $response = $adapter->handle($method, $params, $_SERVER, (string) ($_SERVER['PATH_INFO'] ?? ''));
+    try {
+        $adapter = new Adapter($config, make_http_client());
+        $response = $adapter->handle($method, $params, $_SERVER, (string) ($_SERVER['PATH_INFO'] ?? ''));
+    } catch (\Throwable $e) {
+        error_log('[nexwall-adapter] unexpected ' . get_class($e) . ' at ' . basename($e->getFile()) . ':' . $e->getLine());
+        $response = $failure('internal_error', 'The adapter had an unexpected problem. Please try again later.');
+    }
 
-    http_response_code($response->status);
-    header('Content-Type: application/json; charset=utf-8');
-    header('X-Content-Type-Options: nosniff');
-    foreach ($response->headers as $name => $value) {
-        header($name . ': ' . $value);
-    }
-    if ($response->status !== 204 && $method !== 'HEAD') {
-        echo json_encode($response->body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-    }
+    send_response($response, $method);
 }
 
 if (!\defined('NEXWALL_ADAPTER_NO_RUN')) {

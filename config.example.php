@@ -7,6 +7,7 @@
  * 3. Change "output" only if your template expects a different JSON shape (see README.md).
  *
  * Never commit config.php or put it in a public repository: it holds your API key.
+ * Keep the key in quotes. Do not leave copies such as config.php.bak in a public folder.
  * Anything you leave out falls back to the defaults in api.php (Config::defaults()).
  */
 
@@ -54,13 +55,31 @@ return [
         'per_day' => 3000,
     ],
 
+    // NexWall API calls for ALL visitors together (cache misses only; cached answers are free).
+    // The per-IP limit cannot stop many different addresses from using up your daily quota; this
+    // can. Over the limit the adapter serves the last cached copy or answers 503. 0 = no limit.
+    // Example for Pro (10,000 requests a day): 'per_minute' => 120, 'per_day' => 8000.
+    'upstream_limit' => [
+        'per_minute' => 0,
+        'per_day' => 0,
+    ],
+
     // Only if your site is behind Cloudflare or another proxy: the $_SERVER key with the real
     // visitor IP, e.g. 'HTTP_CF_CONNECTING_IP'. Leave empty otherwise (the header can be faked).
     'trust_proxy_header' => '',
 
+    // The proxies allowed to set that header (IP addresses or CIDR ranges). The header is ignored
+    // on requests from any other address, so visitors who reach your server directly cannot fake it.
+    // Empty: Cloudflare's published ranges for HTTP_CF_CONNECTING_IP, otherwise only proxies on the
+    // same server or private network (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1, fc00::/7).
+    // Example: ['203.0.113.10', '198.51.100.0/24'].
+    'trusted_proxies' => [],
+
     // Optional shared secret the app sends as the X-App-Token header (or ?token=).
     // It stops casual use of your adapter by others. It is NOT real security, because anything
-    // inside an APK can be extracted; the rate limit and max_page are the real protection.
+    // inside an APK can be extracted. The per-IP limit, max_page and upstream_limit protect your
+    // quota, but nothing stops a patient crawler with many IP addresses from reading what the
+    // adapter serves.
     'app_token' => '',
 
     // For web templates that call the adapter from a browser on another domain:

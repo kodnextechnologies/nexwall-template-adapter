@@ -11,6 +11,11 @@ declare(strict_types=1);
 
 namespace NexWallAdapter\Tests;
 
+if (PHP_SAPI !== 'cli') { // command line only: never run over the web (Nginx ignores .htaccess)
+    http_response_code(404);
+    exit;
+}
+
 use NexWallAdapter\Adapter;
 use NexWallAdapter\FileCache;
 use NexWallAdapter\HttpClient;
@@ -502,6 +507,9 @@ $cache->put('new', ['data' => []], 1_800_000_000 + MAX_CACHE_AGE);
 same(1, $cache->gc(1_800_000_000 + MAX_CACHE_AGE + 1), 'one old file removed');
 check($cache->get('new') !== null && $cache->get('old') === null, 'new kept, old gone');
 check(is_file($dir . '/.htaccess'), 'cache folder gets a deny-all .htaccess');
+
+// Security tests (SSRF, key leaks, proxy headers, quota, disk, .htaccess, a real web server) -----
+require __DIR__ . '/security-tests.php';
 
 // --- done ------------------------------------------------------------------------------------------
 foreach ($tempDirs as $dir) {

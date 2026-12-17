@@ -1,7 +1,8 @@
 # NexWall Template Adapter (Apache / LiteSpeed). Nginx ignores this file: see README.md.
 
-# Never serve the config, the tests or the cache folder.
-<FilesMatch "^(config\.php|config\.example\.php)$">
+# Never serve the settings or copies of them (config.php.bak, config.php~ ... would be sent as
+# plain text, key included), PHP error logs, dotfiles, editor backups or archives.
+<FilesMatch "^(config.*|error_log|\..*|.*\.(bak|old|orig|save|swp|swo|tmp|dist|log|zip|tar|gz|sql)|.*~)$">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>
@@ -13,7 +14,8 @@
 
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteRule ^(tests|cache)(/|$) - [F,L]
+  # The tests only run from the command line anyway, and cache/ has its own "deny all".
+  RewriteRule ^(tests|cache|\.git)(/|$) - [F,L]
 
   # Optional "pretty" URLs: /nexwall/categories -> api.php?route=categories
   # Uncomment the two lines below if your template needs paths without "api.php".

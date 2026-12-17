@@ -20,11 +20,11 @@ NexWall API  ──►  JSON with image_url / thumbnail_url
 - **Maps the JSON** to the shape your template already expects (`config.php` → `output`), so most templates need only a new base URL.
 - **Caches API responses on disk for at most 24 hours.** Wallpapers that NexWall removes or changes drop out of your app within a day. A 404 or 403 from the API deletes the cached copy at once.
 - **Passes quota and plan details through.** On a 429 (quota used up) or a 403 (content needs a higher plan), you get `upgrade_url`, `upgrade_plan`, `upgrade_price` and `retry_after`.
-- **Limits requests per client IP** (IPv6 counted per /64) and caps how many pages a list can go, so nobody can use your adapter to crawl the catalogue.
+- **Limits requests per client IP** (IPv6 counted per /64) and caps how many pages a list can go. Optionally it also caps the API calls of all visitors together (`upstream_limit`), so others cannot use up your daily quota. These limits slow crawlers down; they cannot stop a crawler that uses many IP addresses.
 
 ## What it does not do (and why)
 
-- **It does not import, sync or mirror the catalogue into your template's database or admin panel.** Many templates have an "add wallpaper" admin page, and it is tempting to fill it with everything from the API. Do not do that. The [NexWall Developer API License](https://nexwall.kodnextech.com/wallpaper-api/license) (section 4) does not allow mirroring the catalogue, publishing a bulk download archive or reselling raw files. Section 3 allows reasonable temporary caching and asks you to honour removals, updated URLs and access restrictions. This adapter is built around that model: the app asks, the adapter fetches, and the short cache expires.
+- **It does not import, sync or mirror the catalogue into your template's database or admin panel.** Many templates have an "add wallpaper" admin page, and it is tempting to fill it with everything from the API. This adapter is not built for that: the app asks, the adapter fetches, and the short cache expires. What you may store, and for how long, is set by the [NexWall Developer API License](https://nexwall.kodnextech.com/wallpaper-api/license).
 - **It does not download or store image files.** Only JSON is cached. The app loads `image_url` and `thumbnail_url` directly.
 - **It is not a public API for other developers.** Run it as the private backend of your own app(s). Do not offer it to other people under your own brand, and do not share your key. Every developer, including every buyer of a template, needs their own NexWall key.
 - **It does not expose catalogue-sync features.** `updated_since` and other parameters outside the allow-list are never forwarded.
@@ -33,7 +33,7 @@ You remain responsible for how your app uses the API. Read the full [licence](ht
 
 ## Requirements
 
-- PHP 8.0 or newer (tested on 8.4)
+- PHP 8.0 or newer (tested on 8.2, 8.3 and 8.4). PHP 7.x cannot run it: `api.php` stops with a parse error before `config.php` is read.
 - The `curl` extension, or `allow_url_fopen = On` (the adapter falls back to it)
 - A folder PHP can write to (for the cache and rate-limit counters)
 - Outgoing HTTPS allowed to `nexwall.kodnextech.com` (most shared hosts allow it; `tests/live-check.php` tells you)
@@ -297,7 +297,10 @@ Errors use `error_envelope` plus `error` and `message`:
 | 422 | `invalid_*`, `missing_*`, `invalid_request` | Bad page, id, sort or search text |
 | 429 | `too_many_requests` | **This adapter's** per-IP limit. Includes `retry_after`. |
 | 429 | `rate_limit_exceeded`, `per_minute_limit_exceeded` | **Your NexWall quota** is used up. Includes `retry_after`, `upgrade_url`, `upgrade_plan`, `upgrade_price`, `resets_at`, `remaining_requests_today` (when the API sends them). |
+| 503 | `busy` | **This adapter's** `upstream_limit` is reached and nothing is cached for the request. Includes `retry_after`. |
 | 500 | `not_configured` | No API key in `config.php` |
+| 500 | `config_error` | `config.php` has a PHP error, for example a key without quotes. The details go to the PHP error log, never the key itself. |
+| 500 | `internal_error` | An unexpected PHP error. The class, file and line go to the PHP error log. |
 | 502 | `upstream_auth_failed` | NexWall rejected the key. Check `config.php`. |
 | 502 | `upstream_unavailable`, `upstream_error`, `bad_upstream_response` | The API could not be reached or failed |
 
@@ -306,7 +309,7 @@ When the NexWall quota runs out (or the API is down) and a copy younger than 24 
 - `X-NexWall-Quota: exceeded` (quota only)
 - `X-NexWall-Upgrade-Url`
 
-Quota, plan and key problems are written to the PHP error log as `[nexwall-adapter] …`. The key itself is never logged. The upgrade link is meant for you, the app owner. Most apps should show users a plain "try again later" message.
+Quota, plan and key problems are written to the PHP error log as `[nexwall-adapter] …`. The key itself is never logged, and it is replaced with `[hidden]` if an API message ever contains it. The upgrade link is meant for you, the app owner. Most apps should show users a plain "try again later" message.
 
 ## Caching and removals
 
@@ -322,7 +325,7 @@ Quota, plan and key problems are written to the PHP error log as `[nexwall-adapt
 - **Removals take effect.** When the API answers 404 or 403 for something, the cached copy is deleted at once and the error is passed on. Everything else refreshes when its cache time runs out.
 - **Clean-up.** About once every 50 fresh API answers, the adapter deletes cache files older than 24 hours. Set `gc_probability` in `config.php` to change this.
 - **Old answers after a key or plan change.** The cache key includes a hash of your API key, so a new key never gets the old key's answers. After upgrading the plan on the same key, delete the `cache/responses` folder to see the new categories at once.
-- **Keep copies in the app short-lived too.** Do not keep API lists for weeks in the app or in your own database. Drop items the adapter no longer returns. Sections 3 and 6 of the [licence](https://nexwall.kodnextech.com/wallpaper-api/license) cover this.
+- **Keep copies in the app short-lived too.** Do not keep API lists for weeks in the app or in your own database. Drop items the adapter no longer returns. Check the [licence](https://nexwall.kodnextech.com/wallpaper-api/license) for what you may keep.
 
 ## How many API requests the adapter makes
 
@@ -337,28 +340,38 @@ Each different request costs **at most one** API call per cache period, however 
 
 The Free plan (100 requests/day) works for building and testing. A published app with real users will usually need Pro (10,000/day) or Ultra (50,000/day, and live MP4 wallpapers). Your developer dashboard shows the real numbers. Longer cache times cut requests, but removed wallpapers then take longer to disappear (never more than 24 hours).
 
+Requests the cache cannot answer (a new search text, a new page, an unknown id) each cost one API call. One IP address can cause at most `rate_limit` calls (default 60 a minute, 3,000 a day), but many addresses together can use up your daily quota. `upstream_limit` in `config.php` caps the calls of all visitors together: a per-minute value slows a flood down, and a per-day value a little below your plan's quota (for example `'per_day' => 8000` on Pro) keeps headroom for your other apps and keys. Over the limit, the adapter serves cached copies or answers `503 busy` until the next minute or day.
+
 ## Security notes
 
 - **The key stays on the server.**
   - It lives only in `config.php` or the `NEXWALL_API_KEY` environment variable.
   - Never put it in the APK, IPA or web JavaScript.
-  - `.htaccess` blocks web access to `config.php`, `tests/` and `cache/`.
+  - Keep it in quotes. If `config.php` has a PHP error (a key pasted without quotes is the usual one), the adapter answers `500 config_error` and logs only the error type and line, because PHP's own message would contain the key.
+  - The adapter turns off `display_errors` while it handles a request, so PHP warnings do not end up in its JSON answers.
+- **What `.htaccess` blocks (Apache and LiteSpeed):** `config.php` and copies of it (`config.php.bak`, `config.php~`, `config.old.php` …), `error_log` and `*.log` files, dotfiles, backups and archives, and the `tests/` (with mod_rewrite) and `cache/` folders. Many cPanel hosts write PHP errors to a file called `error_log` next to the script; without this rule anyone could read it.
+- **Without `.htaccess` (Nginx, or Apache with `AllowOverride None`):**
+  - `config.php` is still safe while PHP runs it, because it prints nothing. A copy with another ending, such as `config.php.bak`, would be sent as plain text, so do not leave copies there.
+  - The scripts in `tests/` only run from the command line; over the web they answer 404.
+  - Add rules like these before the `location ~ \.php$` block:
+    ```nginx
+    location ~ ^/nexwall/(config|error_log|tests/|cache/|\.) { return 404; }
+    location ~ ^/nexwall/.*(~|\.(bak|old|orig|save|swp|log|zip|tar|gz|sql))$ { return 404; }
+    ```
 - **Better still, keep the secrets outside `public_html`.**
   - Put the real settings in a file outside the web root and make `config.php` a single line: `<?php return require '/home/youruser/nexwall-config.php';`
   - Or set the environment variable `NEXWALL_ADAPTER_CONFIG` to that file's path.
-- **Nginx ignores `.htaccess`.** Add rules like these:
-  ```nginx
-  location ~ ^/nexwall/(config\.php|config\.example\.php|tests/|cache/) { deny all; }
-  ```
-- **`app_token` only slows people down.** Anyone can pull it out of an APK. The real protections are the per-IP limit and `max_page`.
-- **Set `trust_proxy_header` only behind a real proxy**, such as `HTTP_CF_CONNECTING_IP` on Cloudflare. Otherwise visitors can fake their IP.
-- **Upstream errors are not echoed.** Error answers never include the NexWall API's own message for 401, so a bad key cannot leak through.
+  - The same goes for `cache_dir` (see step 3).
+- **`app_token` only slows people down.** Anyone can pull it out of an APK. The per-IP limit, `max_page` and `upstream_limit` protect your quota. Nothing stops a patient crawler with many IP addresses from reading what the adapter serves.
+- **Set `trust_proxy_header` only behind a real proxy**, such as `HTTP_CF_CONNECTING_IP` on Cloudflare. The header is believed only on requests that come from `trusted_proxies` (by default Cloudflare's published ranges for `HTTP_CF_CONNECTING_IP`, and only private or loopback addresses for any other header), so a visitor who reaches your server directly cannot fake an IP. For `X-Forwarded-For`, the adapter uses the right-most address that is not one of your proxies; entries further left can be forged.
+- **Nothing else leaves the server.** The adapter calls only `base_url` with the allow-listed parameters, never follows redirects (the key would go along), does not echo request text in errors, and never includes the NexWall API's message for 401. CORS headers are sent only when you set `cors_allow_origin`, and never with credentials.
+- **Disk use stays bounded.** Only successful API answers are cached, and they are deleted after 24 hours. Rate-limit counters share at most 256 small files, so requests from very many addresses cannot fill the disk or use up your hosting account's file (inode) limit.
 
 ## Testing
 
 ```bash
-php -l api.php && php -l config.example.php && php -l tests/run-tests.php && php -l tests/live-check.php
-php tests/run-tests.php            # offline: fake HTTP layer, 105 checks, no key or network needed
+for f in api.php config.example.php tests/*.php; do php -l "$f"; done
+php tests/run-tests.php            # offline: 219 checks, no key or internet needed
 php tests/live-check.php           # live: one call to the keyless demo endpoint (checks outbound HTTPS)
 php tests/live-check.php --with-key  # also /categories through the adapter with the key in config.php
 ```
@@ -371,12 +384,16 @@ php tests/live-check.php --with-key  # also /categories through the adapter with
 - the per-IP limit, including IPv6 /64 grouping
 - validation, `max_page`, the parameter allow-list, app token, CORS and health
 
+`security-tests.php` (run by `run-tests.php`) tries what an attacker would: requests aimed at other hosts or paths, the key echoed back by the API, forged proxy headers, floods from many addresses, `upstream_limit`, the `.htaccess` rules, and finally a real web server (`php -S` on 127.0.0.1, which ignores `.htaccess` like Nginx) with a fake API: redirects not followed, `config.php` and `tests/` over the web, and a `config.php` with a key pasted without quotes. It needs `proc_open` and skips that last part without it.
+
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
 | `api.php/categories` gives 404 but `api.php?action=categories` works | Your host does not pass path info to PHP. Use query style, or enable the rewrite lines in `.htaccess` and use `?route=` URLs. |
 | `"error": "not_configured"` | `config.php` is missing or `api_key` is empty. |
+| `"error": "config_error"` | `config.php` has a PHP error. Check that the key is in quotes: `'api_key' => '42\|abc…',`. The PHP error log gives the line. |
+| `"error": "busy"` | `upstream_limit` is reached. Raise it in `config.php`, or wait for the next minute or day. |
 | `"error": "upstream_auth_failed"` | The key is wrong, revoked or has spaces around it. |
 | `"error": "upstream_unavailable"` | Your host blocks outgoing HTTPS. Run `php tests/live-check.php` and ask the host to allow `nexwall.kodnextech.com:443`. |
 | `/health` shows `"cache_writable": false` | Make `cache_dir` writable by PHP (755 or 775) or point it to a folder that is. |
