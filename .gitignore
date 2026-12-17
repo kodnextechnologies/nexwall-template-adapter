@@ -1,0 +1,14 @@
+# your settings (holds the API key): never commit
+config.php
+
+# runtime cache and rate-limit counters (keep the protective files)
+cache/*
+!cache/.htaccess
+!cache/index.html
+
+# logs / OS / editors
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
